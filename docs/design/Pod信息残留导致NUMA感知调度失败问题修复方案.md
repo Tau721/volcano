@@ -271,7 +271,8 @@ func (sc *SchedulerCache) clearUnassignedNumaPodByUID(uid types.UID) {
 
 `syncTask` 在 pod 存在时，按读到的 `pod.Spec.NodeName` 对账：
 
-- `spec.nodeName == ""`：pod 未绑定 → 按 UID 删除；
+- `spec.nodeName == ""`：pod 未绑定 → **保留**条目。bind 可能在本次 GET 之后才提交，
+  立即删除会丢失预占；等 cache task 变为 Pending 后由 Snapshot prune 释放；
 - `spec.nodeName == 某个节点`：只保留该节点上的条目，删除其他节点上的同 UID 条目；
 - `NotFound`：按 UID 删除。
 
@@ -287,8 +288,9 @@ func (sc *SchedulerCache) clearUnassignedNumaPodByUID(uid types.UID) {
 3. **resync 滞后**：`resyncTask` 是限速队列 + 独立 goroutine，执行时 pod 可能已被
    **后续 session** 重新调度并绑到另一个节点。
 
-因此对账必须以 pod **当前**的 `spec.nodeName` 为准：保留该节点条目、删除其他节点的
-同 UID 条目。**不能**写成"`newPod.Spec.NodeName != oldTask.NodeName` 就按 UID 全删"——
+因此对账必须以 pod **当前**的 `spec.nodeName` 为准：pod 已绑定到其他节点时，删除本节点条目；
+pod 未绑定时保留条目（由 Snapshot prune 在 task 变为 Pending 后释放）。
+**不能**写成"`newPod.Spec.NodeName != oldTask.NodeName` 就按 UID 全删"——
 一个过期的 resync 会把后续 session 刚写入的新条目误删，造成真实的预占丢失。
 
 实现放在 `syncTask`（`processResyncTask` 是独立 goroutine），**不要**放进
@@ -383,7 +385,8 @@ for _, node := range sc.Nodes {
 ### 7.2 删除侧
 
 - `TestClearUnassignedNuma*`：无 `NodeName`、无 job、多节点残留都能清理；
-- `TestSyncTask_ReconcilesUnassignedNumaPods`：`NotFound` / 未绑定 / 绑到同节点 / 绑到其他节点；
+- `TestSyncTask_ReconcilesUnassignedNumaPods`：`NotFound` / 未绑定（保留，由 Snapshot
+  清除）/ 绑到同节点（保留）/ 绑到其他节点（立即释放）；
 - `TestReconcileUnassignedNumaPod`、`TestPruneUnassignedNumaPods`：节点一致性、deny-list 状态、`Unknown` 保留；
 - `TestIntegration_DeletePodClearsNumaReservation`、`TestIntegration_SnapshotPrunesByTaskState`：真实 cache + 插件链路。
 

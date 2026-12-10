@@ -228,12 +228,13 @@ pod 改到新节点时，旧节点上的条目必须被移除。
    | `syncTask` 读到的 pod | 处理 |
    | --- | --- |
    | `NotFound` | 删除该 UID 的所有条目 |
-   | `spec.nodeName == ""` | 删除该 UID 的所有条目 |
+   | `spec.nodeName == ""` | **保留**；等 cache task 变为 Pending 后由 Snapshot prune 释放 |
    | `spec.nodeName == 条目所在节点` | **保留**（pod 确实在该节点，等 CRD 确认） |
    | `spec.nodeName` 为其他节点 | 删除本节点的条目 |
 
    不无条件删除的原因：bind 失败可能是 "pod 已被另一个调度器绑到节点 X"，若 X 正是目标
-   节点，pod 其实在该节点上，条目应保留到 CRD 确认，否则会短暂丢失预占；
+   节点，pod 其实在该节点上，条目应保留到 CRD 确认；而 `spec.nodeName == ""` 也可能是
+   bind 请求在 GET 之后才提交，立即删除会短暂丢失预占，因此交给 Snapshot prune 兜底；
 3. 其余路径作为兜底：删除端 UID 清理（8.2）、Snapshot 存活 prune（8.3）、
    换节点迁移（8.4）。
 
@@ -820,7 +821,8 @@ func (sc *SchedulerCache) clearUnassignedNumaPodByUID(uid types.UID) {
 
 `syncTask` 在 pod 存在时，按读到的 `pod.Spec.NodeName` 对账：
 
-- `spec.nodeName == ""`：pod 未绑定 → 按 UID 删除；
+- `spec.nodeName == ""`：pod 未绑定 → **保留**；等 cache task 变为 Pending 后由
+  Snapshot prune 释放（避免 bind 在 GET 之后才提交时误删）；
 - `spec.nodeName == 某个节点`：只保留该节点上的条目，删除其他节点上的同 UID 条目；
 - `NotFound`：按 UID 删除。
 
