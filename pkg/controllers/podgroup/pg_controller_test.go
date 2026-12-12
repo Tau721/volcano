@@ -24,14 +24,18 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	kubeclient "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 
@@ -811,6 +815,50 @@ func Test_createOrUpdateNormalPodPG(t *testing.T) {
 	})
 }
 
+func TestCreateOrUpdateNormalPodPGRetriesOnConflict(t *testing.T) {
+	namespace := "test"
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name:      "pod1",
+		Namespace: namespace,
+		UID:       types.UID("pod-uid"),
+		Labels:    map[string]string{"app": "training"},
+	}}
+	pgName := vcbatch.PodgroupNamePrefix + string(pod.UID)
+
+	c := newFakeController()
+	c.inheritOwnerAnnotations = false
+
+	_, err := c.kubeClient.CoreV1().Pods(namespace).Create(context.TODO(), pod, metav1.CreateOptions{})
+	assert.NoError(t, err)
+
+	existing := c.buildPodGroupFromPod(pod, pgName)
+	existing.Labels = map[string]string{"app": "old"}
+	_, err = c.vcClient.SchedulingV1beta1().PodGroups(namespace).Create(context.TODO(), existing, metav1.CreateOptions{})
+	assert.NoError(t, err)
+	assert.NoError(t, c.vcInformerFactory.Scheduling().V1beta1().PodGroups().Informer().GetIndexer().Add(existing))
+
+	conflicted := false
+	c.vcClient.(*vcclient.Clientset).PrependReactor("update", "podgroups", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if conflicted {
+			return false, nil, nil
+		}
+		conflicted = true
+		update := action.(k8stesting.UpdateAction)
+		return true, nil, apierrors.NewConflict(
+			schema.GroupResource{Group: "scheduling.volcano.sh", Resource: "podgroups"},
+			update.GetObject().(metav1.Object).GetName(),
+			fmt.Errorf("the object has been modified"),
+		)
+	})
+
+	assert.NoError(t, c.createOrUpdateNormalPodPG(pod))
+	assert.True(t, conflicted, "the first update should hit a conflict")
+
+	updated, err := c.vcClient.SchedulingV1beta1().PodGroups(namespace).Get(context.TODO(), pgName, metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]string{"app": "training"}, updated.Labels)
+}
+
 func Test_pgcontroller_buildPodGroupFromPod(t *testing.T) {
 	// Common test data
 	podName := "test-pod"
@@ -1083,6 +1131,10 @@ func TestPodGroupLabelsFromPod(t *testing.T) {
 
 	podLabels["tenant"] = "production"
 	assert.Equal(t, "research", got["tenant"], "PodGroup labels must not alias Pod labels")
+
+	assert.Empty(t, podGroupLabelsFromPod(nil))
+	assert.Empty(t, podGroupLabelsFromPod(map[string]string{podTemplateHashLabelKey: "7d8f9b"}),
+		"a fully filtered label set must be empty")
 }
 
 func TestPodGroupLabelSynchronization(t *testing.T) {
@@ -1108,6 +1160,437 @@ func TestPodGroupLabelSynchronization(t *testing.T) {
 	assert.Equal(t, map[string]string{"app": "training", "tenant": "production"}, podGroup.Labels)
 }
 
+func TestPodGroupLabelsFromOwnerTemplate(t *testing.T) {
+	namespace := "test"
+	isController := true
+	ownerUID := types.UID("owner-uid")
+	pgName := vcbatch.PodgroupNamePrefix + string(ownerUID)
+
+	ownedPod := func(name string, labels map[string]string, kind, apiVersion string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: namespace,
+				Labels:    labels,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: apiVersion,
+					Kind:       kind,
+					Name:       "owner-1",
+					UID:        ownerUID,
+					Controller: &isController,
+				}},
+			},
+		}
+	}
+
+	t.Run("ReplicaSet template labels replace per-pod labels", func(t *testing.T) {
+		c := newFakeController()
+		_, err := c.kubeClient.AppsV1().ReplicaSets(namespace).Create(context.TODO(), &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "owner-1", Namespace: namespace, UID: ownerUID},
+			Spec: appsv1.ReplicaSetSpec{Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{"app": "training", "tenant": "research"},
+			}}},
+		}, metav1.CreateOptions{})
+		assert.NoError(t, err)
+
+		pod := ownedPod("worker-0", map[string]string{
+			"app":                   "training",
+			"tenant":                "research",
+			podTemplateHashLabelKey: "7d8f9b",
+			"example.com/pod-id":    "worker-0",
+		}, "ReplicaSet", "apps/v1")
+
+		podGroup := c.buildPodGroupFromPod(pod, pgName)
+		assert.Equal(t, map[string]string{"app": "training", "tenant": "research"}, podGroup.Labels)
+	})
+
+	t.Run("DaemonSet owner is not read", func(t *testing.T) {
+		c := newFakeController()
+		// Present in the API, but the controller only reads informer-backed kinds.
+		_, err := c.kubeClient.AppsV1().DaemonSets(namespace).Create(context.TODO(), &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "owner-1", Namespace: namespace, UID: ownerUID,
+				Labels: map[string]string{"team": "ml"},
+			},
+			Spec: appsv1.DaemonSetSpec{Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{"app": "agent", "tier": "node"},
+			}}},
+		}, metav1.CreateOptions{})
+		assert.NoError(t, err)
+
+		pod := ownedPod("agent-node-1", map[string]string{
+			"app":                          "agent",
+			"pod-template-generation":      "7",
+			controllerRevisionHashLabelKey: "hash-1",
+		}, "DaemonSet", "apps/v1")
+
+		podGroup := c.buildPodGroupFromPod(pod, pgName)
+		assert.Equal(t, map[string]string{"app": "agent", "pod-template-generation": "7"}, podGroup.Labels)
+	})
+
+	t.Run("StatefulSet owner labels merge with the pod template", func(t *testing.T) {
+		c := newFakeController()
+		_, err := c.kubeClient.AppsV1().StatefulSets(namespace).Create(context.TODO(), &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "owner-1", Namespace: namespace, UID: ownerUID,
+				Labels: map[string]string{"team": "ml", "app": "stale"},
+			},
+			Spec: appsv1.StatefulSetSpec{Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{"app": "training", "tier": "gpu"},
+			}}},
+		}, metav1.CreateOptions{})
+		assert.NoError(t, err)
+
+		pod := ownedPod("worker-0", map[string]string{
+			"app": "training", "tier": "gpu", "example.com/pod-id": "worker-0",
+		}, "StatefulSet", "apps/v1")
+
+		podGroup := c.buildPodGroupFromPod(pod, pgName)
+		assert.Equal(t, map[string]string{"team": "ml", "app": "training", "tier": "gpu"}, podGroup.Labels)
+	})
+
+	t.Run("Job owner is not read", func(t *testing.T) {
+		c := newFakeController()
+		// Present in the API, but the controller only reads informer-backed kinds.
+		_, err := c.kubeClient.BatchV1().Jobs(namespace).Create(context.TODO(), &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "owner-1", Namespace: namespace, UID: ownerUID,
+				Labels: map[string]string{"team": "ml"},
+			},
+			Spec: batchv1.JobSpec{Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{"app": "training"},
+			}}},
+		}, metav1.CreateOptions{})
+		assert.NoError(t, err)
+
+		pod := ownedPod("worker-0", map[string]string{"app": "training"}, "Job", "batch/v1")
+
+		podGroup := c.buildPodGroupFromPod(pod, pgName)
+		assert.Equal(t, map[string]string{"app": "training"}, podGroup.Labels)
+	})
+
+	t.Run("ReplicaSet hash label is filtered from owner labels", func(t *testing.T) {
+		c := newFakeController()
+		_, err := c.kubeClient.AppsV1().ReplicaSets(namespace).Create(context.TODO(), &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "owner-1", Namespace: namespace, UID: ownerUID,
+				Labels: map[string]string{
+					"app": "training", "team": "ml", podTemplateHashLabelKey: "7d8f9b",
+				},
+			},
+			Spec: appsv1.ReplicaSetSpec{Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{"app": "training"},
+			}}},
+		}, metav1.CreateOptions{})
+		assert.NoError(t, err)
+
+		pod := ownedPod("worker-0", map[string]string{"app": "training"}, "ReplicaSet", "apps/v1")
+
+		podGroup := c.buildPodGroupFromPod(pod, pgName)
+		assert.Equal(t, map[string]string{"app": "training", "team": "ml"}, podGroup.Labels)
+	})
+
+	t.Run("Volcano Job owner is not read as a Kubernetes Job", func(t *testing.T) {
+		c := newFakeController()
+		_, err := c.kubeClient.BatchV1().Jobs(namespace).Create(context.TODO(), &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: "owner-1", Namespace: namespace, UID: ownerUID},
+			Spec: batchv1.JobSpec{Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{"app": "k8s-job"},
+			}}},
+		}, metav1.CreateOptions{})
+		assert.NoError(t, err)
+
+		pod := ownedPod("worker-0", map[string]string{"app": "training"}, "Job", "batch.volcano.sh/v1alpha1")
+
+		podGroup := c.buildPodGroupFromPod(pod, pgName)
+		assert.Equal(t, map[string]string{"app": "training"}, podGroup.Labels)
+	})
+
+	t.Run("Unreadable owner falls back to pod labels", func(t *testing.T) {
+		c := newFakeController()
+		pod := ownedPod("worker-0", map[string]string{"app": "training"}, "ReplicaSet", "apps/v1")
+
+		podGroup := c.buildPodGroupFromPod(pod, pgName)
+		assert.Equal(t, map[string]string{"app": "training"}, podGroup.Labels)
+	})
+
+	t.Run("Unreadable built-in owner falls back to common sibling labels", func(t *testing.T) {
+		c := newFakeController()
+		pod0 := ownedPod("worker-0", map[string]string{
+			"app": "training", "example.com/pod-id": "worker-0",
+		}, "ReplicaSet", "apps/v1")
+		pod1 := ownedPod("worker-1", map[string]string{
+			"app": "training", "example.com/pod-id": "worker-1",
+		}, "ReplicaSet", "apps/v1")
+		for _, pod := range []*v1.Pod{pod0, pod1} {
+			assert.NoError(t, c.podInformer.Informer().GetIndexer().Add(pod))
+		}
+
+		podGroup := c.buildPodGroupFromPod(pod0, pgName)
+		assert.Equal(t, map[string]string{"app": "training"}, podGroup.Labels)
+	})
+}
+
+func TestPodGroupLabelsFromOwnerInformerCache(t *testing.T) {
+	namespace := "test"
+	isController := true
+	ownerUID := types.UID("cached-owner-uid")
+	pgName := vcbatch.PodgroupNamePrefix + string(ownerUID)
+
+	ownedPod := func(name, kind string) *v1.Pod {
+		return &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			Labels:    map[string]string{"app": "pod-label"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       kind,
+				Name:       "owner-1",
+				UID:        ownerUID,
+				Controller: &isController,
+			}},
+		}}
+	}
+
+	t.Run("ReplicaSet", func(t *testing.T) {
+		c := newFakeController()
+		c.inheritOwnerAnnotations = false
+		// Keep the owner only in the informer cache: an API read would miss it.
+		rs := &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "owner-1", Namespace: namespace, UID: ownerUID,
+				Labels: map[string]string{"team": "ml"},
+			},
+			Spec: appsv1.ReplicaSetSpec{Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{"app": "cached"},
+			}}},
+		}
+		assert.NoError(t, c.rsInformer.Informer().GetIndexer().Add(rs))
+
+		podGroup := c.buildPodGroupFromPod(ownedPod("worker-0", "ReplicaSet"), pgName)
+		assert.Equal(t, map[string]string{"app": "cached", "team": "ml"}, podGroup.Labels)
+	})
+
+	t.Run("StatefulSet", func(t *testing.T) {
+		c := newFakeController()
+		c.inheritOwnerAnnotations = false
+		sts := &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "owner-1", Namespace: namespace, UID: ownerUID,
+				Labels: map[string]string{"team": "ml"},
+			},
+			Spec: appsv1.StatefulSetSpec{Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{"app": "cached"},
+			}}},
+		}
+		assert.NoError(t, c.stsInformer.Informer().GetIndexer().Add(sts))
+
+		podGroup := c.buildPodGroupFromPod(ownedPod("worker-0", "StatefulSet"), pgName)
+		assert.Equal(t, map[string]string{"app": "cached", "team": "ml"}, podGroup.Labels)
+	})
+}
+
+func TestPodOwnerUIDIndexFunc(t *testing.T) {
+	isController := true
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "worker-0",
+		OwnerReferences: []metav1.OwnerReference{{
+			Kind: "Job", Name: "job-1", UID: "owner-uid", Controller: &isController,
+		}},
+	}}
+
+	keys, err := podOwnerUIDIndexFunc(pod)
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"owner-uid"}, keys)
+
+	keys, err = podOwnerUIDIndexFunc(&v1.Pod{})
+	assert.NoError(t, err)
+	assert.Empty(t, keys)
+
+	keys, err = podOwnerUIDIndexFunc("not-a-pod")
+	assert.NoError(t, err)
+	assert.Empty(t, keys)
+}
+
+func TestPodGroupLabelsStayStableAcrossPods(t *testing.T) {
+	namespace := "test"
+	isController := true
+	ownerUID := types.UID("owner-uid")
+	pgName := vcbatch.PodgroupNamePrefix + string(ownerUID)
+
+	c := newFakeController()
+	_, err := c.kubeClient.AppsV1().StatefulSets(namespace).Create(context.TODO(), &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "owner-1", Namespace: namespace, UID: ownerUID},
+		Spec: appsv1.StatefulSetSpec{Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+			Labels: map[string]string{"app": "training", "tenant": "research"},
+		}}},
+	}, metav1.CreateOptions{})
+	assert.NoError(t, err)
+
+	podFor := func(name string) *v1.Pod {
+		return &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			Labels: map[string]string{
+				"app":                      "training",
+				"tenant":                   "research",
+				"example.com/pod-id":       name,
+				statefulSetPodNameLabelKey: name,
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "StatefulSet",
+				Name:       "owner-1",
+				UID:        ownerUID,
+				Controller: &isController,
+			}},
+		}}
+	}
+
+	podGroup := c.buildPodGroupFromPod(podFor("worker-0"), pgName)
+	assert.False(t, c.shouldUpdateExistingPodGroup(podGroup, podFor("worker-1")),
+		"per-pod labels must not make another Pod rewrite the PodGroup")
+	assert.Equal(t, map[string]string{"app": "training", "tenant": "research"}, podGroup.Labels)
+}
+
+func TestPodGroupLabelsFollowOwnerTemplateChanges(t *testing.T) {
+	namespace := "test"
+	isController := true
+	ownerUID := types.UID("owner-uid")
+	pgName := vcbatch.PodgroupNamePrefix + string(ownerUID)
+
+	c := newFakeController()
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "owner-1", Namespace: namespace, UID: ownerUID},
+		Spec: appsv1.ReplicaSetSpec{Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+			Labels: map[string]string{"app": "training", "tenant": "research"},
+		}}},
+	}
+	_, err := c.kubeClient.AppsV1().ReplicaSets(namespace).Create(context.TODO(), rs, metav1.CreateOptions{})
+	assert.NoError(t, err)
+
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name:      "worker-0",
+		Namespace: namespace,
+		Labels:    map[string]string{"app": "training", "tenant": "research"},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "apps/v1",
+			Kind:       "ReplicaSet",
+			Name:       "owner-1",
+			UID:        ownerUID,
+			Controller: &isController,
+		}},
+	}}
+
+	podGroup := c.buildPodGroupFromPod(pod, pgName)
+	assert.Equal(t, map[string]string{"app": "training", "tenant": "research"}, podGroup.Labels)
+
+	rs.Spec.Template.Labels["tenant"] = "production"
+	_, err = c.kubeClient.AppsV1().ReplicaSets(namespace).Update(context.TODO(), rs, metav1.UpdateOptions{})
+	assert.NoError(t, err)
+
+	assert.True(t, c.shouldUpdateExistingPodGroup(podGroup, pod))
+	assert.Equal(t, map[string]string{"app": "training", "tenant": "production"}, podGroup.Labels)
+}
+
+func TestPodGroupLabelsFromSiblingPods(t *testing.T) {
+	namespace := "test"
+	isController := true
+	ownerUID := types.UID("custom-owner-uid")
+	pgName := vcbatch.PodgroupNamePrefix + string(ownerUID)
+
+	customPod := func(name string, labels, annotations map[string]string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        name,
+				Namespace:   namespace,
+				Labels:      labels,
+				Annotations: annotations,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "training.example.com/v1",
+					Kind:       "TrainingJob",
+					Name:       "job-1",
+					UID:        ownerUID,
+					Controller: &isController,
+				}},
+			},
+		}
+	}
+
+	t.Run("keeps only labels common to every sibling pod", func(t *testing.T) {
+		c := newFakeController()
+		worker0 := customPod("worker-0", map[string]string{
+			"app": "training", "tenant": "research", "example.com/pod-id": "worker-0",
+		}, nil)
+		worker1 := customPod("worker-1", map[string]string{
+			"app": "training", "tenant": "research", "example.com/pod-id": "worker-1",
+		}, nil)
+		worker2 := customPod("worker-2", map[string]string{"app": "training"}, nil)
+		for _, pod := range []*v1.Pod{worker0, worker1, worker2} {
+			assert.NoError(t, c.podInformer.Informer().GetIndexer().Add(pod))
+		}
+
+		podGroup := c.buildPodGroupFromPod(worker0, pgName)
+		assert.Equal(t, map[string]string{"app": "training"}, podGroup.Labels)
+		assert.False(t, c.shouldUpdateExistingPodGroup(podGroup, worker1),
+			"per-pod labels must not make another Pod rewrite the PodGroup")
+	})
+
+	t.Run("skips pods bound to another PodGroup", func(t *testing.T) {
+		c := newFakeController()
+		worker0 := customPod("worker-0", map[string]string{"app": "training", "tenant": "research"}, nil)
+		worker1 := customPod("worker-1", map[string]string{"app": "training", "tenant": "research"}, nil)
+		foreign := customPod("foreign-0", map[string]string{"app": "other"}, map[string]string{
+			scheduling.KubeGroupNameAnnotationKey: "leaderworker-podgroup",
+		})
+		for _, pod := range []*v1.Pod{worker0, worker1, foreign} {
+			assert.NoError(t, c.podInformer.Informer().GetIndexer().Add(pod))
+		}
+
+		podGroup := c.buildPodGroupFromPod(worker0, pgName)
+		assert.Equal(t, map[string]string{"app": "training", "tenant": "research"}, podGroup.Labels)
+	})
+
+	t.Run("built-in owner template wins over sibling pods", func(t *testing.T) {
+		c := newFakeController()
+		_, err := c.kubeClient.AppsV1().ReplicaSets(namespace).Create(context.TODO(), &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "owner-1", Namespace: namespace, UID: ownerUID},
+			Spec: appsv1.ReplicaSetSpec{Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+				Labels: map[string]string{"app": "training", "tenant": "research"},
+			}}},
+		}, metav1.CreateOptions{})
+		assert.NoError(t, err)
+
+		replicaPod := func(name string, labels map[string]string) *v1.Pod {
+			return &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: namespace,
+				Labels:    labels,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1",
+					Kind:       "ReplicaSet",
+					Name:       "owner-1",
+					UID:        ownerUID,
+					Controller: &isController,
+				}},
+			}}
+		}
+		// The sibling's tenant differs, so sibling intersection alone would drop it.
+		pod0 := replicaPod("worker-0", map[string]string{
+			"app": "training", "tenant": "research", "example.com/pod-id": "worker-0",
+		})
+		pod1 := replicaPod("worker-1", map[string]string{
+			"app": "training", "tenant": "staging", "example.com/pod-id": "worker-1",
+		})
+		for _, pod := range []*v1.Pod{pod0, pod1} {
+			assert.NoError(t, c.podInformer.Informer().GetIndexer().Add(pod))
+		}
+
+		podGroup := c.buildPodGroupFromPod(pod0, pgName)
+		assert.Equal(t, map[string]string{"app": "training", "tenant": "research"}, podGroup.Labels)
+	})
+}
+
 func TestMergePodGroupAnnotationsPreservesRuntimeLease(t *testing.T) {
 	existing := map[string]string{
 		"volcano.sh/custom-key":                      "old",
@@ -1128,6 +1611,23 @@ func TestMergePodGroupAnnotationsPreservesRuntimeLease(t *testing.T) {
 	// Omission intentionally retains the last Volcano-derived value: pg-controller
 	// must not use a rollout update as an implicit delete for runtime state.
 	assert.Equal(t, "old", mergePodGroupAnnotations(existing, nil)["volcano.sh/custom-key"])
+
+	assert.Empty(t, mergePodGroupAnnotations(nil, nil))
+	assert.Empty(t, mergePodGroupAnnotations(nil, map[string]string{"example.com/ignored": "x"}),
+		"non-Volcano annotations must not be inherited")
+}
+
+func TestShouldUpdateExistingPodGroupIgnoresEmptyMaps(t *testing.T) {
+	c := newFakeController()
+	c.inheritOwnerAnnotations = false
+
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "test"}}
+	podGroup := c.buildPodGroupFromPod(pod, "podgroup-test")
+	// The API server drops empty maps on the way out.
+	podGroup.Labels = nil
+	podGroup.Annotations = nil
+
+	assert.False(t, c.shouldUpdateExistingPodGroup(podGroup, pod))
 }
 
 func TestPodLabelUpdateEnqueuesOnlyLabelChanges(t *testing.T) {

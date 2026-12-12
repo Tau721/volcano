@@ -95,6 +95,9 @@ func (pg *pgcontroller) Initialize(opt *framework.ControllerOption) error {
 		AddFunc:    pg.addPod,
 		UpdateFunc: pg.updatePod,
 	})
+	if err := pg.podInformer.Informer().AddIndexers(cache.Indexers{podOwnerUIDIndex: podOwnerUIDIndexFunc}); err != nil {
+		return err
+	}
 
 	factory := opt.VCSharedInformerFactory
 	pg.vcInformerFactory = factory
