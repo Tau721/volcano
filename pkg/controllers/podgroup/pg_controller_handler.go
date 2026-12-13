@@ -28,6 +28,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -627,13 +628,8 @@ func (pg *pgcontroller) commonSiblingLabels(pod *v1.Pod) (map[string]string, boo
 		return nil, false
 	}
 
-	objs, err := pg.podInformer.Informer().GetIndexer().ByIndex(podOwnerUIDIndex, string(owner.UID))
-	if err != nil {
-		klog.Errorf("Failed to list Pods of owner %s <%s/%s> for Pod <%s/%s>: %v",
-			owner.Kind, pod.Namespace, owner.Name, pod.Namespace, pod.Name, err)
-		return nil, false
-	}
-	if len(objs) == 0 {
+	siblings := pg.getSiblingPods(pod, owner)
+	if len(siblings) == 0 {
 		return nil, false
 	}
 
@@ -642,9 +638,8 @@ func (pg *pgcontroller) commonSiblingLabels(pod *v1.Pod) (map[string]string, boo
 	for key, value := range pod.Labels {
 		common[key] = value
 	}
-	for _, obj := range objs {
-		sibling, ok := obj.(*v1.Pod)
-		if !ok || sibling.Namespace != pod.Namespace || sibling.Name == pod.Name {
+	for _, sibling := range siblings {
+		if sibling.Namespace != pod.Namespace || sibling.Name == pod.Name {
 			continue
 		}
 		if assigned := sibling.Annotations[scheduling.KubeGroupNameAnnotationKey]; assigned != "" && assigned != pgName {
@@ -660,6 +655,41 @@ func (pg *pgcontroller) commonSiblingLabels(pod *v1.Pod) (map[string]string, boo
 		}
 	}
 	return common, true
+}
+
+// getSiblingPods returns the Pods owned by the given controller owner. It uses
+// the owner index and falls back to scanning the namespace when the index is
+// unavailable.
+func (pg *pgcontroller) getSiblingPods(pod *v1.Pod, owner *metav1.OwnerReference) []*v1.Pod {
+	objs, err := pg.podInformer.Informer().GetIndexer().ByIndex(podOwnerUIDIndex, string(owner.UID))
+	if err == nil {
+		siblings := make([]*v1.Pod, 0, len(objs))
+		for _, obj := range objs {
+			if sibling, ok := obj.(*v1.Pod); ok {
+				siblings = append(siblings, sibling)
+			}
+		}
+		return siblings
+	}
+
+	// The owner index is an optimization; scan the namespace instead of losing
+	// the shared-label behavior when it is unavailable.
+	klog.Errorf("Failed to use the Pod owner index for Pod <%s/%s>, scanning the namespace: %v",
+		pod.Namespace, pod.Name, err)
+	pods, err := pg.podLister.Pods(pod.Namespace).List(labels.Everything())
+	if err != nil {
+		klog.Errorf("Failed to list Pods of owner %s <%s/%s>: %v",
+			owner.Kind, pod.Namespace, owner.Name, err)
+		return nil
+	}
+
+	siblings := make([]*v1.Pod, 0, len(pods))
+	for _, sibling := range pods {
+		if ref := metav1.GetControllerOf(sibling); ref != nil && ref.UID == owner.UID {
+			siblings = append(siblings, sibling)
+		}
+	}
+	return siblings
 }
 
 // podGroupLabelsFromPod returns a copy of the labels an automatically managed

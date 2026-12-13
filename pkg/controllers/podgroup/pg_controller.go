@@ -96,7 +96,7 @@ func (pg *pgcontroller) Initialize(opt *framework.ControllerOption) error {
 		UpdateFunc: pg.updatePod,
 	})
 	if err := pg.podInformer.Informer().AddIndexers(cache.Indexers{podOwnerUIDIndex: podOwnerUIDIndexFunc}); err != nil {
-		return err
+		klog.Errorf("Failed to add the Pod owner index, PodGroup label sync will scan the namespace instead: %v", err)
 	}
 
 	factory := opt.VCSharedInformerFactory

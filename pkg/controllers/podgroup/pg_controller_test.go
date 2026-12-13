@@ -1630,6 +1630,48 @@ func TestPodOwnerUIDIndexFunc(t *testing.T) {
 	assert.Empty(t, keys)
 }
 
+func TestCommonSiblingLabelsFallsBackWithoutOwnerIndex(t *testing.T) {
+	kubeClient := kubeclient.NewSimpleClientset()
+	sharedInformers := informers.NewSharedInformerFactory(kubeClient, 0)
+
+	c := &pgcontroller{}
+	c.podInformer = sharedInformers.Core().V1().Pods()
+	c.podLister = c.podInformer.Lister()
+	// The owner index is deliberately not registered: commonSiblingLabels must
+	// fall back to scanning the namespace.
+
+	isController := true
+	ownerUID := types.UID("owner-uid")
+	newPod := func(name string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "test",
+				UID:       types.UID("uid-" + name),
+				Labels: map[string]string{
+					"app":                "training",
+					"example.com/pod-id": name,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "example.com/v1",
+					Kind:       "TrainingJob",
+					Name:       "job",
+					UID:        ownerUID,
+					Controller: &isController,
+				}},
+			},
+		}
+	}
+
+	pod0, pod1 := newPod("pod-0"), newPod("pod-1")
+	assert.NoError(t, c.podInformer.Informer().GetIndexer().Add(pod0))
+	assert.NoError(t, c.podInformer.Informer().GetIndexer().Add(pod1))
+
+	got, found := c.commonSiblingLabels(pod0)
+	assert.True(t, found)
+	assert.Equal(t, map[string]string{"app": "training"}, got)
+}
+
 func TestPodGroupLabelsStayStableAcrossPods(t *testing.T) {
 	namespace := "test"
 	isController := true
