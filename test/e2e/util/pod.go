@@ -34,6 +34,7 @@ type PodSpec struct {
 	Tolerations     []v1.Toleration
 	Annotations     map[string]string
 	Labels          map[string]string
+	OwnerReferences []metav1.OwnerReference
 	SchedulerName   string
 	RestartPolicy   v1.RestartPolicy
 	NodeSelector    map[string]string
@@ -49,6 +50,10 @@ func CreatePod(ctx *TestContext, spec PodSpec) *v1.Pod {
 
 	if len(spec.Labels) > 0 {
 		meta.Labels = spec.Labels
+	}
+
+	if len(spec.OwnerReferences) > 0 {
+		meta.OwnerReferences = spec.OwnerReferences
 	}
 
 	pod := &v1.Pod{

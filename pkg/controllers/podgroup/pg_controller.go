@@ -95,6 +95,9 @@ func (pg *pgcontroller) Initialize(opt *framework.ControllerOption) error {
 		AddFunc:    pg.addPod,
 		UpdateFunc: pg.updatePod,
 	})
+	if err := pg.podInformer.Informer().AddIndexers(cache.Indexers{podOwnerUIDIndex: podOwnerUIDIndexFunc}); err != nil {
+		return err
+	}
 
 	factory := opt.VCSharedInformerFactory
 	pg.vcInformerFactory = factory
@@ -172,10 +175,10 @@ func (pg *pgcontroller) processNextReq() bool {
 		return true
 	}
 
-	// Normal pods use the deterministic, controller-managed PodGroup name. This
-	// also updates inherited labels after a pod-template label change.
-	klog.V(4).Infof("Try to create or update PodGroup for pod %s/%s", pod.Namespace, pod.Name)
-	if err := pg.createOrUpdateNormalPodPG(pod); err != nil {
+	// Normal pods use the deterministic, controller-managed PodGroup name.
+	// Pod events only create a missing PodGroup and sync its labels.
+	klog.V(4).Infof("Try to create PodGroup or sync its labels for pod %s/%s", pod.Namespace, pod.Name)
+	if err := pg.createNormalPodPGIfNotExist(pod); err != nil {
 		klog.Errorf("Failed to handle Pod <%s/%s>: %v", pod.Namespace, pod.Name, err)
 		pg.queue.AddRateLimited(req)
 		return true

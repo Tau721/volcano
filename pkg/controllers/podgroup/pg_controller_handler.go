@@ -52,6 +52,22 @@ var podGroupExcludedPodLabelPrefixes = []string{
 	"batch.kubernetes.io/",
 }
 
+// podOwnerUIDIndex keys Pods by their controller owner UID so the PodGroup
+// controller can find a Pod's siblings without scanning a namespace.
+const podOwnerUIDIndex = "volcano.sh/pg-controller-owner-uid"
+
+func podOwnerUIDIndexFunc(obj interface{}) ([]string, error) {
+	pod, ok := obj.(*v1.Pod)
+	if !ok {
+		return nil, nil
+	}
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil || owner.UID == "" {
+		return nil, nil
+	}
+	return []string{string(owner.UID)}, nil
+}
+
 type podRequest struct {
 	podName      string
 	podNamespace string
@@ -326,6 +342,20 @@ func (pg *pgcontroller) inheritUpperAnnotations(upperAnnotations map[string]stri
 	}
 }
 
+// createNormalPodPGIfNotExist creates the PodGroup for a Pod when it is missing,
+// then syncs the PodGroup labels and the Pod's group-name annotation.
+//
+//   - ReplicaSet / StatefulSet: their owner events call
+//     createOrUpdateNormalPodPG in advance, so the PodGroup normally already
+//     exists and is not created here.
+//   - A ReplicaSet / StatefulSet Pod whose event is delivered before the owner
+//     event also creates the PodGroup here.
+//   - Other workload kinds (DaemonSet, Job, custom controllers): there is no
+//     owner event handling here, so the PodGroup is created when their first
+//     Pod is processed; later Pods do not create it.
+//
+// Labels are patched only when they differ, and the Pod always gets its
+// group-name annotation afterwards.
 func (pg *pgcontroller) createNormalPodPGIfNotExist(pod *v1.Pod) error {
 	pgName := helpers.GeneratePodgroupName(pod)
 
@@ -342,17 +372,55 @@ func (pg *pgcontroller) createNormalPodPGIfNotExist(pod *v1.Pod) error {
 				klog.Errorf("Failed to create normal PodGroup for Pod <%s/%s>: %v",
 					pod.Namespace, pod.Name, err)
 				return err
-			} else {
-				klog.V(4).Infof("PodGroup <%s/%s> already exists for Pod <%s/%s>",
-					pod.Namespace, pgName, pod.Namespace, pod.Name)
 			}
+			// Created concurrently; fall through to the label sync below.
+			klog.V(4).Infof("PodGroup <%s/%s> already exists for Pod <%s/%s>",
+				pod.Namespace, pgName, pod.Namespace, pod.Name)
 		} else {
 			klog.V(4).Infof("PodGroup <%s/%s> created for Pod <%s/%s>",
 				pod.Namespace, pgName, pod.Namespace, pod.Name)
+			return pg.updatePodAnnotations(pod, pgName)
 		}
 	}
 
+	if err := pg.patchPodGroupLabels(pod, pgName); err != nil {
+		return err
+	}
 	return pg.updatePodAnnotations(pod, pgName)
+}
+
+// patchPodGroupLabels replaces the PodGroup's labels with the ones derived from
+// the Pod. A JSON patch carries no resourceVersion and touches only labels;
+// unchanged labels are skipped.
+func (pg *pgcontroller) patchPodGroupLabels(pod *v1.Pod, pgName string) error {
+	desiredLabels := pg.podGroupLabels(pod)
+
+	existing, err := pg.pgLister.PodGroups(pod.Namespace).Get(pgName)
+	if err != nil && !apierrors.IsNotFound(err) {
+		klog.Errorf("Failed to get normal PodGroup for Pod <%s/%s>: %v",
+			pod.Namespace, pod.Name, err)
+		return err
+	}
+	if err == nil && equalStringMap(desiredLabels, existing.Labels) {
+		return nil
+	}
+
+	patch, err := json.Marshal([]map[string]interface{}{
+		{"op": "add", "path": "/metadata/labels", "value": desiredLabels},
+	})
+	if err != nil {
+		klog.Errorf("Failed to marshal PodGroup label patch for Pod <%s/%s>: %v",
+			pod.Namespace, pod.Name, err)
+		return err
+	}
+	if _, err := pg.vcClient.SchedulingV1beta1().PodGroups(pod.Namespace).Patch(context.TODO(), pgName, types.JSONPatchType, patch, metav1.PatchOptions{}); err != nil {
+		klog.Errorf("Failed to patch labels of PodGroup <%s/%s> for Pod <%s/%s>: %v",
+			pod.Namespace, pgName, pod.Namespace, pod.Name, err)
+		return err
+	}
+	klog.V(4).Infof("PodGroup <%s/%s> labels synced for Pod <%s/%s>",
+		pod.Namespace, pgName, pod.Namespace, pod.Name)
+	return nil
 }
 
 // When statefulSet is updated, its associated pod template may change.
@@ -411,7 +479,7 @@ func (pg *pgcontroller) buildPodGroupFromPod(pod *v1.Pod, pgName string) *schedu
 			Name:            pgName,
 			OwnerReferences: newPGOwnerReferences(pod),
 			Annotations:     map[string]string{},
-			Labels:          podGroupLabelsFromPod(pod.Labels),
+			Labels:          pg.podGroupLabels(pod),
 		},
 		Spec: scheduling.PodGroupSpec{
 			MinMember:         minMember,
@@ -466,23 +534,150 @@ func (pg *pgcontroller) buildPodGroupFromPod(pod *v1.Pod, pgName string) *schedu
 	return obj
 }
 
-// podGroupLabelsFromPod copies the stable, user-facing labels from a Pod onto
-// an automatically managed PodGroup. Repack selects native workloads through
-// PodGroup labels, so this keeps a workload's pod-template labels available on
-// its scheduling unit without coupling Repack to workload-specific owners.
+// podGroupLabels returns the labels an automatically managed PodGroup carries.
+// It reads the controller owner's own labels and pod template labels so that
+// every Pod of the same owner derives the same set. Custom workload kinds
+// without a readable owner fall back to the labels common to all sibling Pods,
+// and ownerless Pods to their own labels.
+func (pg *pgcontroller) podGroupLabels(pod *v1.Pod) map[string]string {
+	if workloadLabels, found := pg.workloadLabels(pod); found {
+		return podGroupLabelsFromPod(workloadLabels)
+	}
+	if commonLabels, found := pg.commonSiblingLabels(pod); found {
+		return podGroupLabelsFromPod(commonLabels)
+	}
+	return podGroupLabelsFromPod(pod.Labels)
+}
+
+// workloadLabels returns the labels of the Pod's workload: the controller
+// owner's own labels merged with its pod template labels. Both describe the
+// workload rather than a single Pod, so every Pod of the same owner derives the
+// same set; pod template labels win on conflict because they describe the Pods
+// themselves. Only ReplicaSet and StatefulSet are read: they are backed by the
+// controller's informers, while other kinds would need an API GET on every
+// reconcile. found is false for every other owner kind and for read failures.
+func (pg *pgcontroller) workloadLabels(pod *v1.Pod) (map[string]string, bool) {
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil {
+		return nil, false
+	}
+	groupVersion, err := schema.ParseGroupVersion(owner.APIVersion)
+	if err != nil {
+		return nil, false
+	}
+
+	var ownerLabels, templateLabels map[string]string
+	switch {
+	case groupVersion.Group == "apps" && owner.Kind == "ReplicaSet":
+		var rs *appsv1.ReplicaSet
+		if pg.rsInformer != nil {
+			rs, err = pg.rsInformer.Lister().ReplicaSets(pod.Namespace).Get(owner.Name)
+		}
+		if pg.rsInformer == nil || apierrors.IsNotFound(err) {
+			rs, err = pg.kubeClient.AppsV1().ReplicaSets(pod.Namespace).Get(context.TODO(), owner.Name, metav1.GetOptions{})
+		}
+		if err != nil {
+			logOwnerReadError(pod, owner, err)
+			return nil, false
+		}
+		ownerLabels, templateLabels = rs.Labels, rs.Spec.Template.Labels
+	case groupVersion.Group == "apps" && owner.Kind == "StatefulSet":
+		var sts *appsv1.StatefulSet
+		if pg.stsInformer != nil {
+			sts, err = pg.stsInformer.Lister().StatefulSets(pod.Namespace).Get(owner.Name)
+		}
+		if pg.stsInformer == nil || apierrors.IsNotFound(err) {
+			sts, err = pg.kubeClient.AppsV1().StatefulSets(pod.Namespace).Get(context.TODO(), owner.Name, metav1.GetOptions{})
+		}
+		if err != nil {
+			logOwnerReadError(pod, owner, err)
+			return nil, false
+		}
+		ownerLabels, templateLabels = sts.Labels, sts.Spec.Template.Labels
+	default:
+		return nil, false
+	}
+
+	merged := make(map[string]string, len(ownerLabels)+len(templateLabels))
+	for key, value := range ownerLabels {
+		merged[key] = value
+	}
+	for key, value := range templateLabels {
+		merged[key] = value
+	}
+	return merged, true
+}
+
+func logOwnerReadError(pod *v1.Pod, owner *metav1.OwnerReference, err error) {
+	if apierrors.IsNotFound(err) {
+		klog.V(4).Infof("Owner %s <%s/%s> of Pod <%s/%s> not found", owner.Kind, pod.Namespace, owner.Name, pod.Namespace, pod.Name)
+		return
+	}
+	klog.Errorf("Failed to get owner %s <%s/%s> of Pod <%s/%s>: %v", owner.Kind, pod.Namespace, owner.Name, pod.Namespace, pod.Name, err)
+}
+
+// commonSiblingLabels returns the labels shared by all Pods of the Pod's
+// controller owner. It is the fallback for custom workload kinds whose pod
+// template cannot be read: labels whose value differs between siblings are
+// dropped, so per-Pod labels never reach the PodGroup. Pods already bound to
+// another PodGroup do not narrow the result.
+func (pg *pgcontroller) commonSiblingLabels(pod *v1.Pod) (map[string]string, bool) {
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil || owner.UID == "" {
+		return nil, false
+	}
+
+	objs, err := pg.podInformer.Informer().GetIndexer().ByIndex(podOwnerUIDIndex, string(owner.UID))
+	if err != nil {
+		klog.Errorf("Failed to list Pods of owner %s <%s/%s> for Pod <%s/%s>: %v",
+			owner.Kind, pod.Namespace, owner.Name, pod.Namespace, pod.Name, err)
+		return nil, false
+	}
+	if len(objs) == 0 {
+		return nil, false
+	}
+
+	pgName := helpers.GeneratePodgroupName(pod)
+	common := make(map[string]string, len(pod.Labels))
+	for key, value := range pod.Labels {
+		common[key] = value
+	}
+	for _, obj := range objs {
+		sibling, ok := obj.(*v1.Pod)
+		if !ok || sibling.Namespace != pod.Namespace || sibling.Name == pod.Name {
+			continue
+		}
+		if assigned := sibling.Annotations[scheduling.KubeGroupNameAnnotationKey]; assigned != "" && assigned != pgName {
+			continue
+		}
+		for key, value := range common {
+			if siblingValue, found := sibling.Labels[key]; !found || siblingValue != value {
+				delete(common, key)
+			}
+		}
+		if len(common) == 0 {
+			break
+		}
+	}
+	return common, true
+}
+
+// podGroupLabelsFromPod returns a copy of the labels an automatically managed
+// PodGroup inherits from its workload. Callers pass labels derived from the
+// controller owner, from shared sibling Pod labels, or from the Pod itself.
 //
 // Controller-generated and per-pod labels are deliberately excluded: they
 // either change across rollouts or distinguish replicas in one PodGroup, and
 // therefore would make a PodGroup selector unstable.
-func podGroupLabelsFromPod(podLabels map[string]string) map[string]string {
-	labels := make(map[string]string, len(podLabels))
-	for key, value := range podLabels {
+func podGroupLabelsFromPod(labels map[string]string) map[string]string {
+	filtered := make(map[string]string, len(labels))
+	for key, value := range labels {
 		if isPodGroupExcludedPodLabel(key) {
 			continue
 		}
-		labels[key] = value
+		filtered[key] = value
 	}
-	return labels
+	return filtered
 }
 
 func isPodGroupExcludedPodLabel(labelKey string) bool {
@@ -554,18 +749,32 @@ func (pg *pgcontroller) shouldUpdateExistingPodGroup(podGroup *scheduling.PodGro
 		isUpdated = true
 	}
 
-	if !reflect.DeepEqual(newPodGroup.Labels, podGroup.Labels) {
+	if !equalStringMap(newPodGroup.Labels, podGroup.Labels) {
 		podGroup.Labels = newPodGroup.Labels
 		isUpdated = true
 	}
 
 	mergedAnnotations := mergePodGroupAnnotations(podGroup.Annotations, newPodGroup.Annotations)
-	if !reflect.DeepEqual(mergedAnnotations, podGroup.Annotations) {
+	if !equalStringMap(mergedAnnotations, podGroup.Annotations) {
 		podGroup.Annotations = mergedAnnotations
 		isUpdated = true
 	}
 
 	return isUpdated
+}
+
+// equalStringMap treats nil and empty maps as equal: the API server drops empty
+// maps, so DeepEqual would otherwise report a difference on every reconcile.
+func equalStringMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key, value := range a {
+		if bValue, ok := b[key]; !ok || bValue != value {
+			return false
+		}
+	}
+	return true
 }
 
 // mergePodGroupAnnotations preserves runtime annotations already attached to an
