@@ -70,6 +70,10 @@ type pgcontroller struct {
 
 	// To determine whether inherit owner's annotations for pods when create podgroup
 	inheritOwnerAnnotations bool
+
+	// podOwnerIndexReady reports whether podOwnerUIDIndex was registered on the
+	// shared Pod informer. Only then may sibling lookups use it.
+	podOwnerIndexReady bool
 }
 
 func (pg *pgcontroller) Name() string {
@@ -97,6 +101,8 @@ func (pg *pgcontroller) Initialize(opt *framework.ControllerOption) error {
 	})
 	if err := pg.podInformer.Informer().AddIndexers(cache.Indexers{podOwnerUIDIndex: podOwnerUIDIndexFunc}); err != nil {
 		klog.Errorf("Failed to add the Pod owner index, PodGroup label sync will scan the namespace instead: %v", err)
+	} else {
+		pg.podOwnerIndexReady = true
 	}
 
 	factory := opt.VCSharedInformerFactory

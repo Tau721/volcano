@@ -661,21 +661,23 @@ func (pg *pgcontroller) commonSiblingLabels(pod *v1.Pod) (map[string]string, boo
 // the owner index and falls back to scanning the namespace when the index is
 // unavailable.
 func (pg *pgcontroller) getSiblingPods(pod *v1.Pod, owner *metav1.OwnerReference) []*v1.Pod {
-	objs, err := pg.podInformer.Informer().GetIndexer().ByIndex(podOwnerUIDIndex, string(owner.UID))
-	if err == nil {
-		siblings := make([]*v1.Pod, 0, len(objs))
-		for _, obj := range objs {
-			if sibling, ok := obj.(*v1.Pod); ok {
-				siblings = append(siblings, sibling)
+	if pg.podOwnerIndexReady {
+		objs, err := pg.podInformer.Informer().GetIndexer().ByIndex(podOwnerUIDIndex, string(owner.UID))
+		if err == nil {
+			siblings := make([]*v1.Pod, 0, len(objs))
+			for _, obj := range objs {
+				if sibling, ok := obj.(*v1.Pod); ok {
+					siblings = append(siblings, sibling)
+				}
 			}
+			return siblings
 		}
-		return siblings
+		klog.Errorf("Failed to use the Pod owner index for Pod <%s/%s>, scanning the namespace: %v",
+			pod.Namespace, pod.Name, err)
 	}
 
 	// The owner index is an optimization; scan the namespace instead of losing
 	// the shared-label behavior when it is unavailable.
-	klog.Errorf("Failed to use the Pod owner index for Pod <%s/%s>, scanning the namespace: %v",
-		pod.Namespace, pod.Name, err)
 	pods, err := pg.podLister.Pods(pod.Namespace).List(labels.Everything())
 	if err != nil {
 		klog.Errorf("Failed to list Pods of owner %s <%s/%s>: %v",
